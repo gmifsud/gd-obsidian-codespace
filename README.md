@@ -126,7 +126,7 @@ Work across Vault boundaries to manage external project code.
 **Usage:**
 1. Open **Settings > Community plugins > Code Space**
 2. Enable **External folders**
-3. Click **Add external folder**, choose a source folder outside the Vault, and set its mount location inside the Vault
+3. Click **Add external folder** and choose a source folder outside the vault. Under **Mount location in vault**, select **Choose parent folder…** or type the destination. The selected folder contains the mount. You can edit the final name before clicking **Mount**.
 4. Code Space creates the link, saves the configuration, and indexes code files inside the mounted folder
 
 **Important notes!**

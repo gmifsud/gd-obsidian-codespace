@@ -20,6 +20,10 @@
 /* =================================================================
    Code Space 容器样式
    ================================================================= */
+.code-space-mount-destination {
+    flex-wrap: wrap;
+}
+
 .code-space-container {
     height: 100%;
     min-height: 0;

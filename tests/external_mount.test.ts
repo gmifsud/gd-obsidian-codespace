@@ -19,7 +19,7 @@ import { createRequire } from "node:module";
 import { lstat, mkdtemp, mkdir, readlink, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { suggestMountPath } from "../src/external_mount";
 
 const require = createRequire(import.meta.url);
@@ -44,6 +44,49 @@ async function createManager() {
 }
 
 describe("external mount safety", () => {
+	it.each([false, true])("preserves existing parents on link failure (populated: %s)", async (populate) => {
+		const { manager, root, vaultPath } = await createManager();
+		const parent = path.join(vaultPath, "User folder");
+		const nested = path.join(parent, "new", "nested");
+		const sourcePath = path.join(root, "source");
+		await Promise.all([mkdir(parent), mkdir(sourcePath)]);
+		const link = vi.spyOn(require("fs/promises") as typeof import("node:fs/promises"), "symlink")
+			.mockImplementation(async () => {
+				if (populate) await mkdir(path.join(nested, "other"));
+				throw new Error("forced link denial");
+			});
+		try {
+			await expect(manager.createMount({ id: "fixture", sourcePath, mountPath: "User folder/new/nested/source" }, "junction"))
+				.rejects.toThrow("forced link denial");
+			expect((await lstat(parent)).isDirectory()).toBe(true);
+			if (populate) expect((await lstat(path.join(nested, "other"))).isDirectory()).toBe(true);
+			else await expect(lstat(path.join(parent, "new"))).rejects.toMatchObject({ code: "ENOENT" });
+		} finally { link.mockRestore(); }
+	});
+
+	it.each(["denied", "created by another writer"])("respects parent ownership on mkdir failure: %s", async (scenario) => {
+		const { manager, root, vaultPath } = await createManager();
+		const parent = path.join(vaultPath, "User");
+		const child = path.join(parent, "new");
+		const competing = path.join(child, "nested");
+		const sourcePath = path.join(root, "source");
+		await Promise.all([mkdir(parent), mkdir(sourcePath)]);
+		const fs = require("fs/promises") as { mkdir(path: string): Promise<void> };
+		const originalMkdir = fs.mkdir.bind(fs);
+		const calls = vi.spyOn(fs, "mkdir").mockImplementation(async (dir) => {
+			if (dir === competing && scenario === "created by another writer") await originalMkdir(dir);
+			if (dir === path.join(competing, "denied")) throw Object.assign(new Error("mkdir denied"), { code: "EACCES" });
+			await originalMkdir(dir);
+		});
+		try {
+			await expect(manager.createMount({ id: "fixture", sourcePath, mountPath: "User/new/nested/denied/app" }))
+				.rejects.toThrow("mkdir denied");
+			expect((await lstat(parent)).isDirectory()).toBe(true);
+			if (scenario === "denied") await expect(lstat(child)).rejects.toMatchObject({ code: "ENOENT" });
+			else expect((await lstat(competing)).isDirectory()).toBe(true);
+		} finally { calls.mockRestore(); }
+	});
+
 	it("normalizes trailing separators in mount paths", async () => {
 		const { manager } = await createManager();
 		expect(manager.normalizeMountPath("/External/source///")).toBe("External/source");

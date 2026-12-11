@@ -21,120 +21,124 @@ import CodeSpacePlugin from "./main";
 import { t } from "./lang/helpers";
 import { ENCODING_LABELS, getEncodingDisplayNameKey, normalizeEncodingSetting, normalizeFileEncodings } from "./encoding";
 import type { EncodingLabel, EncodingSetting } from "./encoding";
-import { ExternalMount, ExternalMountLinkType, ExternalMountManager, pickExternalFolder, suggestMountPath } from "./external_mount";
+import { ExternalMount, ExternalMountLinkType, ExternalMountManager, pickExternalFolder } from "./external_mount";
+import { changeDestination, changeSource, chooseParent, eligibleParent, emptyMountDraft } from "./mount_draft";
 
 // Suggester for folder selection
-export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
-	onSelect: (folder: TFolder) => void;
+type MountPickerOptions = { paths: string[]; trigger: HTMLElement };
 
-	constructor(app: App, onSelect: (folder: TFolder) => void) {
+export class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
+	constructor(app: App, private onSelect: (folder: TFolder) => void, private mount?: MountPickerOptions) {
 		super(app);
-		this.onSelect = onSelect;
 	}
 
 	getItems(): TFolder[] {
-		// Get all folders in the vault
-		return this.app.vault.getAllLoadedFiles().filter(f => f instanceof TFolder);
+		const folders = this.app.vault.getAllLoadedFiles().filter((file): file is TFolder => file instanceof TFolder);
+		if (!this.mount) return folders;
+		const root = this.app.vault.getRoot();
+		const paths = this.mount.paths;
+		return [root, ...folders.filter(folder => !folder.isRoot() && eligibleParent(folder.path, paths, Platform.isWin))];
 	}
 
 	getItemText(folder: TFolder): string {
-		// Display folder path
-		return folder.path;
+		return this.mount && folder.isRoot() ? t("TOOLBAR_FILTER_FOLDER_ROOT") : folder.path;
 	}
 
-	onChooseItem(folder: TFolder, _evt: MouseEvent | KeyboardEvent): void {
+	onChooseItem(folder: TFolder): void {
 		this.onSelect(folder);
+	}
+
+	onClose(): void {
+		super.onClose();
+		const trigger = this.mount?.trigger;
+		trigger?.ownerDocument.defaultView?.requestAnimationFrame(() => {
+			if (trigger.isConnected) trigger.focus();
+		});
 	}
 }
 
 class ExternalMountModal extends Modal {
-	private sourcePath = "";
-	private mountPath = "";
-	private onSubmit: (sourcePath: string, mountPath: string) => void;
-	private existingMountPaths: string[];
+	private draft = emptyMountDraft();
+	private submitting = false;
 
-	constructor(app: App, onSubmit: (sourcePath: string, mountPath: string) => void, existingMountPaths: string[] = []) {
+	constructor(app: App, private onSubmit: (source: string, destination: string) => Promise<void>, private paths: () => string[]) {
 		super(app);
-		this.onSubmit = onSubmit;
-		this.existingMountPaths = existingMountPaths;
 		this.setTitle(t("SETTINGS_EXTERNAL_MOUNT_MODAL_TITLE"));
 	}
 
 	onOpen(): void {
 		const { contentEl } = this;
 		contentEl.empty();
-
-		let sourceInput: TextComponent | null = null;
-		let mountInput: TextComponent | null = null;
-
+		let sourceInput: TextComponent;
+		let destinationInput: TextComponent;
+		const updateSource = (value: string, browsed: boolean) => {
+			this.draft = changeSource(this.draft, value, browsed, this.paths());
+			destinationInput.setValue(this.draft.destination);
+		};
 		new Setting(contentEl)
 			.setName(t("SETTINGS_EXTERNAL_MOUNT_SOURCE_NAME"))
 			.setDesc(t("SETTINGS_EXTERNAL_MOUNT_SOURCE_DESC"))
-			.addText((text) => {
+			.addText(text => {
 				sourceInput = text;
-				text
-					.setPlaceholder(t("SETTINGS_EXTERNAL_MOUNT_SOURCE_PLACEHOLDER"))
-					.setValue(this.sourcePath)
-					.onChange((value) => {
-						this.sourcePath = value;
-					});
+				text.setPlaceholder(t("SETTINGS_EXTERNAL_MOUNT_SOURCE_PLACEHOLDER"))
+					.onChange(value => updateSource(value, false));
 			})
-			.addButton((button) => {
-				button
-					.setButtonText(t("SETTINGS_EXTERNAL_MOUNT_BROWSE"))
-					.onClick(async () => {
-						const picked = await pickExternalFolder();
-						if (!picked.path) {
-							if (picked.unavailable) {
-								new Notice(t("SETTINGS_EXTERNAL_MOUNT_DIALOG_UNAVAILABLE"));
-							}
-							return;
-						}
-						this.sourcePath = picked.path;
-						sourceInput?.setValue(picked.path);
-						if (!this.mountPath) {
-							const suggested = suggestMountPath(picked.path, this.existingMountPaths);
-							this.mountPath = suggested;
-							mountInput?.setValue(suggested);
-						}
-					});
-			});
+			.addButton(button => button.setButtonText(t("SETTINGS_EXTERNAL_MOUNT_BROWSE")).onClick(async () => {
+				const picked = await pickExternalFolder();
+				if (picked.unavailable) new Notice(t("SETTINGS_EXTERNAL_MOUNT_DIALOG_UNAVAILABLE"));
+				if (picked.path && contentEl.isConnected && !this.submitting) {
+					sourceInput.setValue(picked.path);
+					updateSource(picked.path, true);
+				}
+			}));
 
-		new Setting(contentEl)
+		const destination = new Setting(contentEl)
 			.setName(t("SETTINGS_EXTERNAL_MOUNT_MOUNT_NAME"))
 			.setDesc(t("SETTINGS_EXTERNAL_MOUNT_MOUNT_DESC"))
-			.addText((text) => {
-				mountInput = text;
-				text
-					.setPlaceholder(t("SETTINGS_EXTERNAL_MOUNT_MOUNT_PLACEHOLDER"))
-					.setValue(this.mountPath)
-					.onChange((value) => {
-						this.mountPath = value;
-					});
-			});
-
-		const buttonContainer = contentEl.createDiv({ cls: "modal-button-container" });
-		const submitBtn = new ButtonComponent(buttonContainer);
-		submitBtn.setButtonText(t("SETTINGS_EXTERNAL_MOUNT_MODAL_CREATE"));
-		submitBtn.setCta();
-		submitBtn.onClick(() => {
-			this.submit();
+			.addText(text => {
+				destinationInput = text;
+				text.setPlaceholder(t("SETTINGS_EXTERNAL_MOUNT_MOUNT_PLACEHOLDER"))
+					.onChange(value => { this.draft = changeDestination(this.draft, value); });
+			})
+			.addButton(button => button.setButtonText(t("MOUNT_CHOOSE_PARENT")).onClick(() => {
+				new FolderSuggestModal(this.app, folder => {
+					const parent = folder.isRoot() ? "" : folder.path;
+					this.draft = chooseParent(this.draft, parent);
+					destinationInput.setValue(this.draft.destination);
+					destination.setDesc(t("MOUNT_SELECTED_PARENT").replace("{0}", () => parent || t("TOOLBAR_FILTER_FOLDER_ROOT")));
+				}, { paths: this.paths(), trigger: button.buttonEl }).open();
+			}));
+		destination.controlEl.addClass("code-space-mount-destination");
+		const feedback = contentEl.createDiv();
+		feedback.setAttr("role", "status");
+		const buttons = contentEl.createDiv({ cls: "modal-button-container" });
+		const submit = new ButtonComponent(buttons).setButtonText(t("SETTINGS_EXTERNAL_MOUNT_MODAL_CREATE")).setCta();
+		submit.onClick(async () => {
+			if (this.submitting) return;
+			const source = this.draft.source.trim();
+			const path = this.draft.destination.trim();
+			if (!source || !path) {
+				feedback.setText(t("SETTINGS_EXTERNAL_MOUNT_INVALID"));
+				return;
+			}
+			this.submitting = true;
+			feedback.setText(t("MOUNT_WORKING"));
+			const controls = Array.from(contentEl.querySelectorAll<HTMLInputElement | HTMLButtonElement>("button,input"));
+			controls.forEach(control => { control.disabled = true; });
+			try {
+				await this.onSubmit(source, path);
+				if (contentEl.isConnected) this.close();
+				new Notice(t("SETTINGS_EXTERNAL_MOUNT_NOTICE_CREATED"));
+			} catch (error) {
+				const message = t("SETTINGS_EXTERNAL_MOUNT_NOTICE_FAILED") + ": " + (error instanceof Error ? error.message : String(error));
+				if (contentEl.isConnected) feedback.setText(message);
+				else new Notice(message);
+			} finally {
+				this.submitting = false;
+				if (contentEl.isConnected) controls.forEach(control => { control.disabled = false; });
+			}
 		});
-
-		const cancelBtn = new ButtonComponent(buttonContainer);
-		cancelBtn.setButtonText(t("SETTINGS_EXTERNAL_MOUNT_MODAL_CANCEL"));
-		cancelBtn.onClick(() => this.close());
-	}
-
-	private submit() {
-		const sourcePath = this.sourcePath.trim();
-		const mountPath = this.mountPath.trim();
-		if (!sourcePath || !mountPath) {
-			new Notice(t("SETTINGS_EXTERNAL_MOUNT_INVALID"));
-			return;
-		}
-		this.close();
-		this.onSubmit(sourcePath, mountPath);
+		new ButtonComponent(buttons).setButtonText(t("SETTINGS_EXTERNAL_MOUNT_MODAL_CANCEL")).onClick(() => this.close());
 	}
 }
 
@@ -295,6 +299,32 @@ export class CodeSpaceSettingTab extends PluginSettingTab {
 	// API contract introduced in 1.13.
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return [];
+	}
+
+	private mountRegistration = Promise.resolve();
+
+	private registerMount(manager: Pick<ExternalMountManager, "normalizeMountPath" | "createMount">, sourcePath: string, path: string): Promise<void> {
+		const operation = this.mountRegistration.then(async () => {
+			const settings = this.plugin.settings;
+			const mountPath = manager.normalizeMountPath(path);
+			if (!mountPath) throw new Error(t("SETTINGS_EXTERNAL_MOUNT_INVALID"));
+			const paths = settings.externalMounts.map(item => item.mountPath);
+			if (!eligibleParent(mountPath, paths, Platform.isWin)) {
+				throw new Error(t("MOUNT_DESTINATION_UNAVAILABLE"));
+			}
+			const mount = { id: createMountId(), sourcePath, mountPath };
+			await manager.createMount(mount, settings.externalMountLinkType);
+			settings.externalMounts.push(mount);
+			try {
+				await this.plugin.saveSettings("none");
+			} catch (error) {
+				settings.externalMounts = settings.externalMounts.filter(item => item !== mount);
+				const detail = error instanceof Error ? error.message : String(error);
+				throw new Error(t("MOUNT_REGISTRATION_FAILED").replace("{0}", () => mountPath) + " (" + detail + ")");
+			}
+		});
+		this.mountRegistration = operation.catch(() => {});
+		return operation;
 	}
 
 	private refreshSettingsView(): void {
@@ -665,40 +695,16 @@ export class CodeSpaceSettingTab extends PluginSettingTab {
 					.setButtonText(t("SETTINGS_EXTERNAL_MOUNT_ADD"))
 					.setCta()
 					.onClick(() => {
-						new ExternalMountModal(this.app, (sourcePath, mountPath) => {
-							void (async () => {
-								const normalizedMountPath = mountManager.normalizeMountPath(mountPath);
-								if (!normalizedMountPath) {
-									new Notice(t("SETTINGS_EXTERNAL_MOUNT_INVALID"));
-									return;
-								}
-								const normalizedMountKey = Platform.isWin ? normalizedMountPath.toLowerCase() : normalizedMountPath;
-								if (this.plugin.settings.externalMounts.some((item) => {
-									const existingPath = mountManager.normalizeMountPath(item.mountPath);
-									const existingKey = Platform.isWin ? existingPath.toLowerCase() : existingPath;
-									return existingKey === normalizedMountKey;
-								})) {
-									new Notice(t("SETTINGS_EXTERNAL_MOUNT_DUPLICATE"));
-									return;
-								}
-
-								const mount: ExternalMount = {
-									id: createMountId(),
-									sourcePath: sourcePath.trim(),
-									mountPath: normalizedMountPath
-								};
-
-								try {
-									await mountManager.createMount(mount, this.plugin.settings.externalMountLinkType);
-									this.plugin.settings.externalMounts.push(mount);
-									await this.plugin.saveSettings("dashboard");
-									new Notice(t("SETTINGS_EXTERNAL_MOUNT_NOTICE_CREATED"));
-											this.refreshSettingsView();
-								} catch (error) {
-									new Notice(`${t("SETTINGS_EXTERNAL_MOUNT_NOTICE_FAILED")}: ${String(error)}`);
-								}
-							})();
-						}, this.plugin.settings.externalMounts.map((item) => item.mountPath)).open();
+						new ExternalMountModal(this.app, async (sourcePath, mountPath) => {
+							await this.registerMount(mountManager, sourcePath, mountPath);
+							try {
+								this.plugin.refreshDashboardViews();
+								this.refreshSettingsView();
+							} catch (error) {
+								console.error("Code Space: failed to refresh after mount registration", error);
+								new Notice(t("MOUNT_REFRESH_FAILED"));
+							}
+						}, () => this.plugin.settings.externalMounts.map(item => item.mountPath)).open();
 					});
 			});
 	}

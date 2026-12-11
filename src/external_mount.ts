@@ -22,7 +22,8 @@ type FsPromises = {
 	lstat(path: string): Promise<FsStats>;
 	realpath(path: string): Promise<string>;
 	readlink(path: string): Promise<string>;
-	mkdir(path: string, options: { recursive: boolean }): Promise<void>;
+	mkdir(path: string): Promise<void>;
+	lstat(path: string, options: { bigint: true }): Promise<FsStats & { dev: bigint; ino: bigint }>;
 	symlink(target: string, path: string, type?: SymlinkType): Promise<void>;
 	unlink(path: string): Promise<void>;
 	rmdir(path: string): Promise<void>;
@@ -32,6 +33,7 @@ type PathModule = {
 	join(...parts: string[]): string;
 	dirname(path: string): string;
 	basename(path: string): string;
+	parse(path: string): { root: string };
 	isAbsolute(path: string): boolean;
 	relative(from: string, to: string): string;
 	resolve(...parts: string[]): string;
@@ -40,6 +42,8 @@ type FsStats = {
 	isDirectory(): boolean;
 	isSymbolicLink(): boolean;
 };
+
+type CreatedDirectory = { path: string; dev: bigint; ino: bigint };
 
 let fsPromisesCache: FsPromises | null = null;
 let pathModuleCache: PathModule | null = null;
@@ -188,7 +192,7 @@ export class ExternalMountManager {
 
 		const targetPath = pathModule.join(vaultRealPath, ...mountPath.split("/").filter(Boolean));
 		await this.validateTargetBoundary(targetPath, vaultRealPath);
-		const existing = await this.safeLstat(targetPath);
+		const existing = await this.lstatIfPresent(targetPath);
 		if (existing) {
 			if (existing.isSymbolicLink()) {
 				const linkTarget = await this.resolveLinkDestination(targetPath);
@@ -200,14 +204,13 @@ export class ExternalMountManager {
 			throw new Error("Mount path already exists");
 		}
 
-		const fsPromises = getFs();
-		const parentPath = pathModule.dirname(targetPath);
-		await fsPromises.mkdir(parentPath, { recursive: true });
+		const created: CreatedDirectory[] = [];
 		try {
+			await this.prepareParents(mountPath, vaultRealPath, created);
+			await this.validateTargetBoundary(targetPath, vaultRealPath);
 			await this.createLink(sourceRealPath, targetPath, linkType);
 		} catch (error) {
-			// 链接创建失败时回收本次新建的空父目录，不在 vault 里留残渣
-			await this.pruneEmptyParents(parentPath, vaultRealPath);
+			await this.removeCreatedParents(created, vaultRealPath);
 			throw error;
 		}
 	}
@@ -347,7 +350,7 @@ export class ExternalMountManager {
 		let currentPath = vaultPath;
 		for (const segment of segments.slice(0, -1)) {
 			currentPath = pathModule.join(currentPath, segment);
-			const stat = await this.safeLstat(currentPath);
+			const stat = await this.lstatIfPresent(currentPath);
 			if (!stat) break;
 			if (stat.isSymbolicLink()) {
 				throw new Error("Mount path cannot be nested under another link");
@@ -375,19 +378,42 @@ export class ExternalMountManager {
 		return caseInsensitive ? first.toLowerCase() === second.toLowerCase() : false;
 	}
 
-	// 自底向上删除空目录，直到遇到非空目录或到达 vault 根（用于回滚 mkdir 残留）
-	private async pruneEmptyParents(dirPath: string, stopPath: string): Promise<void> {
-		const pathModule = getPath();
-		const fsPromises = getFs();
-		let currentPath = dirPath;
-		while (this.isSameOrInside(currentPath, stopPath) && !this.pathsEqual(currentPath, stopPath)) {
-			try {
-				await fsPromises.rmdir(currentPath);
-			} catch {
-				// 目录非空或被并发占用：停止回滚
-				return;
+	private async prepareParents(mountPath: string, vault: string, created: CreatedDirectory[]): Promise<void> {
+		const fs = getFs();
+		let current = vault;
+		for (const segment of mountPath.split("/").slice(0, -1)) {
+			current = getPath().join(current, segment);
+			const existing = await this.lstatIfPresent(current);
+			if (existing) {
+				if (existing.isSymbolicLink() || !existing.isDirectory()) throw new Error("Mount parent must be an ordinary folder");
+				continue;
 			}
-			currentPath = pathModule.dirname(currentPath);
+			let made = false;
+			try {
+				await fs.mkdir(current);
+				made = true;
+			} catch (error) {
+				if ((error as { code?: string }).code !== "EEXIST") throw error;
+			}
+			const stat = await fs.lstat(current, { bigint: true });
+			if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("Mount parent must be an ordinary folder");
+			if (made) created.push({ path: current, dev: stat.dev, ino: stat.ino });
+		}
+	}
+
+	private async removeCreatedParents(created: CreatedDirectory[], vault: string): Promise<void> {
+		const fs = getFs();
+		for (const directory of created.reverse()) {
+			try {
+				await this.validateTargetBoundary(directory.path, vault);
+				const stat = await fs.lstat(directory.path, { bigint: true });
+				if (!stat.isDirectory() || stat.isSymbolicLink() || !stat.ino ||
+					stat.ino !== directory.ino || stat.dev !== directory.dev) break;
+				await fs.rmdir(directory.path);
+			} catch (error) {
+				console.debug("Code Space: stopped cleanup of newly created mount folders", error);
+				break;
+			}
 		}
 	}
 
@@ -409,6 +435,15 @@ export class ExternalMountManager {
 			return await fsPromises.stat(targetPath);
 		} catch {
 			return null;
+		}
+	}
+
+	private async lstatIfPresent(targetPath: string): Promise<FsStats | null> {
+		try {
+			return await getFs().lstat(targetPath);
+		} catch (error) {
+			if ((error as { code?: string }).code === "ENOENT") return null;
+			throw error;
 		}
 	}
 
@@ -497,6 +532,12 @@ export async function pickExternalFolder(): Promise<ExternalFolderPickResult> {
 	} catch {
 		return { path: null, unavailable: true };
 	}
+}
+
+export function mountSourceName(sourcePath: string): string {
+	const path = getPath();
+	const value = sourcePath.trim();
+	return path.basename(value.slice(path.parse(value).root.length));
 }
 
 export function suggestMountPath(sourcePath: string, existingPaths: string[] = []): string {

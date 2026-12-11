@@ -777,7 +777,7 @@ export default class CodeSpacePlugin extends Plugin {
 		this.refreshDashboardViews();
 	}
 
-	private refreshDashboardViews(): void {
+	refreshDashboardViews(): void {
 		const dashboardLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_CODE_DASHBOARD);
 		dashboardLeaves.forEach((leaf) => {
 			if (leaf.view instanceof CodeDashboardView) {

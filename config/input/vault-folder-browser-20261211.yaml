@@ -1,0 +1,65 @@
+metadata:
+  feature: vault-folder-browser
+  date: "2026-12-11"
+  baseline: "6fc704bc"
+  requirements_source: docs/vault-folder-browser.md
+  requirements_status: approved-for-planning
+  pseudocode_status: approved
+  scope: Desktop Add external folder dialog and its mount failure cleanup
+
+inputs:
+  source: Absolute native directory path entered manually or selected with Browse.
+  parent: Optional existing vault directory. Explicit Vault root differs from no choice.
+  destination: Editable vault-relative final path including the link name.
+  configured_mounts: Current externalMounts records using the existing platform comparison rules.
+outputs:
+  preview: Vault-relative path shown before Mount. Browsing writes nothing.
+  success: One directory link and one persisted record with id, sourcePath and mountPath.
+  error: Stage-specific feedback with both inputs retained for correction or retry.
+
+requirements:
+  VM-01:
+    behaviour: Search eligible vault parents by full path with explicit root and keyboard navigation.
+    tests:
+      - {id: picker-navigation, level: desktop, given: Two folders with the same leaf name, when: Search then use arrows and Enter, expect: Distinct full paths and the intended parent selected}
+      - {id: picker-cancel, level: desktop, given: A populated draft, when: Search for a missing folder then clear or press Escape, expect: Search recovers or only picker closes with fields intact and focus returned}
+  VM-02:
+    behaviour: Replace the parent while preserving the child name and internal spaces.
+    tests:
+      - {id: compose-parent, level: unit, given: Source gd-tool-harness, when: Choose Work/Projects/Tools.Harness, expect: Work/Projects/Tools.Harness/gd-tool-harness}
+      - {id: compose-root, level: unit, given: Manually named child harness docs, when: Choose another parent then root, expect: Final path is harness docs without a leading slash}
+  VM-03:
+    behaviour: Support either selection order and preserve manual destination edits.
+    tests:
+      - {id: parent-first, level: unit, given: Selected parent and empty source, when: Type or browse a source including a trailing separator, expect: Pending parent becomes parent/source-name without any writes}
+      - {id: manual-precedence, level: unit, given: A manually typed destination, when: Change the source, expect: Exact destination remains editable and intact}
+      - {id: existing-default, level: unit, given: Destination untouched and no parent selected, when: Browse a source with a configured name collision, expect: Existing External/name suffix convention applies}
+  VM-04:
+    behaviour: Submit once and close on successful registration. Recover from a partial success.
+    tests:
+      - {id: single-submit, level: integration, given: Delayed link or settings operation, when: Activate Mount twice, expect: One creation attempt and one persisted record}
+      - {id: persist-retry, level: integration, given: A matching link and an injected settings-write failure, when: Retry the same draft, expect: Link survives failure and exactly one registration is saved on retry}
+      - {id: live-mapping, level: desktop, given: Disposable external source containing a known file, when: Mount and reopen settings, expect: Linked row persists and the file is accessible through the chosen vault path}
+  VM-05:
+    behaviour: Filter picker choices and revalidate the destination and filesystem at submission.
+    tests:
+      - {id: eligibility, level: unit, given: Configured App plus sibling App2 and hidden folders, when: List parents, expect: Exclude App and descendants and dot segments while retaining App2 and root once}
+      - {id: invalid-target, level: integration, given: Occupied destination or selected parent replaced by a link, when: Submit a typed or picked path, expect: Reject without replacing entries and retain draft for correction}
+      - {id: duplicate-and-adopt, level: integration, given: Registered target or an unregistered identical link, when: Submit, expect: Reject registered duplicate and adopt matching unregistered link exactly once}
+      - {id: link-denied, level: integration, given: An injected link permission failure, when: Submit then correct or cancel, expect: Show link error and keep both fields without registering a mount}
+  VM-06:
+    behaviour: On failure remove only empty directories created by this attempt.
+    tests:
+      - {id: existing-parent, level: filesystem-fixture, given: Pre-existing empty selected parent, when: Link creation fails, expect: Selected parent and its ancestors still exist}
+      - {id: owned-chain, level: filesystem-fixture, given: Newly created nested parents, when: Link or intermediate directory creation fails, expect: Only owned and still-empty parents are eligible for removal in reverse order}
+      - {id: concurrent-content, level: filesystem-fixture, given: Another writer creates a directory first or populates a newly created one, when: Link creation fails, expect: Other directory and content survive and the original error is reported}
+
+execution:
+  working_directory: repository root
+  commands_after_pseudocode_approval:
+    - npm run test -- tests/external_mount.test.ts
+    - npm run test
+    - npm run lint
+    - npm run build
+  acceptance_environment: Disposable Windows desktop vault and external directory
+  evidence: Record automated outcomes separately from focus, layout, resolved target and persisted registration in Obsidian.
