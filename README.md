@@ -336,9 +336,12 @@ npm run build        # Production build
 npm test             # Run unit tests
 npm run lint         # Run ESLint
 npm run dev:copy     # Copy built artifacts to the local Vault
+npm run deploy:vault # Build, deploy changed release files, and reload
 ```
 
-`npm run dev:copy` uses `C:\Nonlinear\ob` and `.obsidian` by default. Set `OBSIDIAN_VAULT_PATH` or `OBSIDIAN_CONFIG_DIR` when your Vault uses different paths.
+`npm run dev:copy` uses `C:\Nonlinear\ob` and `.obsidian` by default. Set `OBSIDIAN_VAULT_PATH` or `OBSIDIAN_CONFIG_DIR` when your Vault uses different paths. It also copies local terminal download assets when `dev-assets` is present.
+
+`npm run deploy:vault` reads `code-space-deploy.local.json` (copy it from `code-space-deploy.example.json`). It builds once, copies changed `main.js`, `manifest.json`, and `styles.css` into each enabled vault, keeps `data.json`, and asks Obsidian to reload Code Space. Preview with `npm run deploy:vault -- --dry-run`.
 
 ### Release workflow
 
