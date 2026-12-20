@@ -13,6 +13,8 @@
 		"lint": "eslint . --max-warnings=0",
 		"dev:copy": "node scripts/copy-to-vault.mjs",
 		"dev:deploy": "npm run build && npm run dev:copy",
+		"deploy": "node scripts/deploy.mjs --config code-space-deploy.local.json",
+		"deploy:vault": "node scripts/deploy.mjs --config code-space-deploy.local.json",
 		"pty:assets": "node scripts/build-pty-assets.mjs"
 	},
 	"keywords": [

@@ -32,3 +32,6 @@ main.js.LEGAL.txt
 # local terminal download assets (dev only)
 dev-assets/
 .pty-build/
+
+# Local Code Space deployment targets
+code-space-deploy.local.json
